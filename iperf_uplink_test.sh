@@ -2,17 +2,26 @@
 set -u
 set -o pipefail
 
-############################################################
-# Tool Metadata
-############################################################
+# ---------------- Metadata ----------------
 TOOL_NAME="iperf Uplink Characterization Tool"
-TOOL_VERSION="v1.0"
+# v1.6 changes:
+# - Safer UDP payload sizing
+# - Hardened connectivity error detection
+# - More robust UDP receiver parsing
+# - Explicit TCP downlink readiness semantics
+TOOL_VERSION="v1.6"
 SCRIPT_START_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 
-############################################################
-# Configuration (Safe Defaults)
-############################################################
-IPERF_SERVER="172.25.70.42"
+# ---------------- Config ----------------
+SERVER_MODE="private"
+
+PRIVATE_SERVER="172.25.70.42"
+PRIVATE_PORT=5201
+
+PUBLIC_TCP_SERVER="iperf.he.net"
+PUBLIC_TCP_PORT=5201
+PUBLIC_UDP_SERVER="speedtest.serverius.net"
+PUBLIC_UDP_PORT=5002
 
 PARALLEL=4
 TCP_DURATION=60
@@ -22,33 +31,91 @@ UDP_MAX_RATE_MBPS=200
 UDP_PROBE_DURATION=20
 UDP_CONFIRM_DURATION=60
 UDP_PRECISION_MBPS=1
+UDP_INFO_PROBE_DURATION=15
 
 UDP_MAX_LOSS_PCT=0
 UDP_MIN_DELIVERY_PCT=99
-
 IPERF_TIMEOUT_SEC=120
+LIVESTREAM_TARGET_MBPS=20
+# Optional: structured parsing (future-safe)
+IPERF_JSON=0
 
-############################################################
-# Operator Prompts
-############################################################
-echo ""
+case "${SERVER_MODE}" in
+  public)
+    TCP_SERVER="${PUBLIC_TCP_SERVER}"
+    TCP_PORT="${PUBLIC_TCP_PORT}"
+    UDP_SERVER="${PUBLIC_UDP_SERVER}"
+    UDP_PORT="${PUBLIC_UDP_PORT}"
+    ;;
+  private)
+    TCP_SERVER="${PRIVATE_SERVER}"
+    TCP_PORT="${PRIVATE_PORT}"
+    UDP_SERVER="${PRIVATE_SERVER}"
+    UDP_PORT="${PRIVATE_PORT}"
+    ;;
+  *)
+    echo "Invalid SERVER_MODE: ${SERVER_MODE}. Valid values: public | private" >&2
+    exit 1
+    ;;
+esac
+
+# ---------------- Operator Input ----------------
 read -rp "Test location (e.g. Church, Home): " TEST_LOCATION
-read -rp "Test description (incident / ticket / purpose): " TEST_DESCRIPTION
+read -rp "Test description: " TEST_DESCRIPTION
+TEST_LOCATION=${TEST_LOCATION:-unspecified}
+TEST_DESCRIPTION=${TEST_DESCRIPTION:-none}
 
-TEST_LOCATION=${TEST_LOCATION:-"unspecified"}
-TEST_DESCRIPTION=${TEST_DESCRIPTION:-"no description provided"}
-
-############################################################
-# Output Directory (Idempotent)
-############################################################
 OUTDIR="iperf_test_${TEST_LOCATION}_${SCRIPT_START_TS}"
 mkdir -p "${OUTDIR}"
 
-############################################################
-# Logging Helpers
-############################################################
+TEST_INCONCLUSIVE=0
+TEST_INCONCLUSIVE_REASON="${TEST_INCONCLUSIVE_REASON:-}"
+
+# ---------------- Logging ----------------
 log() {
-  echo "=== $1 ===" | tee -a "${OUTDIR}/run.log"
+  printf '[%s] %s\n' "$(date +"%H:%M:%S")" "$1" | tee -a "${OUTDIR}/run.log"
+}
+
+abort_run() {
+  log "ERROR: $1"
+  exit 1
+}
+
+mark_inconclusive() {
+  log "INCONCLUSIVE: $1"
+}
+
+iperf_connectivity_failed() {
+  local outfile="$1"
+  grep -Eqi 'unable to connect to server|connection refused|no route to host|network is unreachable|name or service not known|could not connect to server|timed out|connection reset|operation now in progress' "${outfile}"
+}
+
+iperf_inconclusive_failed() {
+  local outfile="$1"
+  grep -Eqi 'server is busy running a test|busy running a test|access denied|control socket has closed unexpectedly|the server is busy|server has terminated|unable to receive control message' "${outfile}"
+}
+
+abort_if_iperf_connectivity_failed() {
+  local outfile="$1"
+  local context="$2"
+
+  if iperf_connectivity_failed "${outfile}"; then
+    abort_run "${context} failed because the iPerf server was unreachable. See ${outfile}."
+  fi
+}
+
+mark_if_iperf_inconclusive_failed() {
+  local outfile="$1"
+  local context="$2"
+
+  if iperf_inconclusive_failed "${outfile}"; then
+    TEST_INCONCLUSIVE=1
+    TEST_INCONCLUSIVE_REASON="${context} could not complete because the iPerf server was busy or refused the test. See ${outfile}."
+    mark_inconclusive "${TEST_INCONCLUSIVE_REASON}"
+    return 0
+  fi
+
+  return 1
 }
 
 run_cmd() {
@@ -59,331 +126,355 @@ run_cmd() {
   return "${rc}"
 }
 
-############################################################
-# Metadata Capture
-############################################################
+# ---------------- Metadata ----------------
 cat > "${OUTDIR}/test_metadata.txt" <<EOF
-Tool: ${TOOL_NAME}
-Version: ${TOOL_VERSION}
+Tool: ${TOOL_NAME} ${TOOL_VERSION}
 Start Time: ${SCRIPT_START_TS}
-
-Test Location: ${TEST_LOCATION}
-Test Description:
-${TEST_DESCRIPTION}
-
+Location: ${TEST_LOCATION}
+Description: ${TEST_DESCRIPTION}
+Server Mode: ${SERVER_MODE}
+TCP Endpoint: ${TCP_SERVER}:${TCP_PORT}
+UDP Endpoint: ${UDP_SERVER}:${UDP_PORT}
 Host: $(hostname)
 User: $(whoami)
 EOF
 
-############################################################
-# Routing / Path Diagnostics
-############################################################
-log "Routing Table"
-route print > "${OUTDIR}/route_print.txt" 2>&1 || true
+# ---------------- Path Evidence ----------------
+log "Collecting path evidence"
 
-log "Traceroute"
-tracert -d "${IPERF_SERVER}" > "${OUTDIR}/tracert.txt" 2>&1 || true
+log "Path evidence: ipconfig"
+ipconfig.exe /all              > "${OUTDIR}/path_ipconfig.txt"
 
-############################################################
-# Path MTU Discovery (DF ICMP Binary Search)
-############################################################
+log "Path evidence: wlan"
+netsh.exe wlan show interfaces > "${OUTDIR}/path_wlan.txt" 2>&1 || true
+
+log "Path evidence: route"
+route.exe print                > "${OUTDIR}/path_route.txt"
+
+log "Path evidence: arp"
+arp.exe -a                     > "${OUTDIR}/path_arp.txt"
+
+if [[ "${SERVER_MODE}" == "private" ]]; then
+  log "Path evidence: traceroute"
+  if ! timeout 45s tracert.exe -d -h 12 -w 750 "${TCP_SERVER}" > "${OUTDIR}/path_traceroute.txt" 2>&1; then
+    echo "Traceroute timed out or failed after 45 seconds" > "${OUTDIR}/path_traceroute.txt"
+  fi
+else
+  echo "Public server mode: traceroute skipped" > "${OUTDIR}/path_traceroute.txt"
+fi
+
+PATH_INTERFACE="wired"
+if grep -Eqi '^[[:space:]]*State[[:space:]]*:[[:space:]]*connected[[:space:]]*$' "${OUTDIR}/path_wlan.txt"; then
+  PATH_INTERFACE="wifi"
+fi
+
+cat > "${OUTDIR}/path_summary.txt" <<EOF
+Server Mode: ${SERVER_MODE}
+Interface Type: ${PATH_INTERFACE}
+See path_* files for raw evidence.
+EOF
+
+# ---------------- MTU Discovery ----------------
 find_path_mtu() {
-  local low=1200
-  local high=1472
-  local mid
-  local success_payload=0
-
-  log "Path MTU Discovery (DF ICMP)"
-
+  local low=1200 high=1472 mid ok=0
   while (( low <= high )); do
     mid=$(( (low + high) / 2 ))
-    if ping -n 1 -f -l "${mid}" "${IPERF_SERVER}" | grep -qi "TTL="; then
-      success_payload="${mid}"
-      low=$(( mid + 1 ))
+    if ping.exe -n 1 -f -l "${mid}" "${UDP_SERVER}" | grep -qi "TTL="; then
+      ok="${mid}"; low=$(( mid + 1 ))
     else
       high=$(( mid - 1 ))
     fi
   done
-
-  if (( success_payload == 0 )); then
-    echo "MTU discovery failed; no DF-safe payload found" \
-      | tee "${OUTDIR}/mtu_discovery.txt"
-    PATH_MTU=""
-    PATH_MTU_PAYLOAD=""
-    return 1
-  fi
-
-  PATH_MTU_PAYLOAD="${success_payload}"
-  PATH_MTU=$(( success_payload + 28 ))
-
+  [[ $ok -gt 0 ]] || return 1
+  PATH_MTU_PAYLOAD="${ok}"
+  PATH_MTU=$(( ok + 28 ))
   {
     echo "MTU Discovery Results"
     echo "Max DF ICMP payload: ${PATH_MTU_PAYLOAD} bytes"
     echo "Estimated path MTU:  ${PATH_MTU} bytes"
-  } | tee "${OUTDIR}/mtu_discovery.txt"
-
-  return 0
+  } > "${OUTDIR}/mtu_discovery.txt"
 }
 
-############################################################
-# MTU Discovery + UDP Payload Selection
-############################################################
-log "Discovering Path MTU"
-if find_path_mtu; then
+PATH_MTU=""
+PATH_MTU_PAYLOAD=""
+
+log "Evaluating path MTU"
+if [[ "${SERVER_MODE}" == "private" ]] && find_path_mtu; then
   UDP_PAYLOAD_BYTES=$(( PATH_MTU_PAYLOAD - 50 ))
-  log "Using MTU-safe UDP payload: ${UDP_PAYLOAD_BYTES} bytes"
+  (( UDP_PAYLOAD_BYTES < 900 )) && UDP_PAYLOAD_BYTES=900
 else
   UDP_PAYLOAD_BYTES=1200
-  log "Falling back to safe UDP payload: ${UDP_PAYLOAD_BYTES} bytes"
+  if [[ "${SERVER_MODE}" == "public" ]]; then
+    echo "Public server mode: MTU discovery skipped" > "${OUTDIR}/mtu_discovery.txt"
+  else
+    echo "Private server mode: MTU discovery failed" > "${OUTDIR}/mtu_discovery.txt"
+  fi
 fi
 
-############################################################
-# TCP Tests
-############################################################
+# ---------------- TCP Tests ----------------
 TCP_UP_STATUS="FAIL"
 TCP_DOWN_STATUS="FAIL"
 
-log "TCP Uplink Test"
-if run_cmd iperf3 -c "${IPERF_SERVER}" -P "${PARALLEL}" -t "${TCP_DURATION}" \
-  | tee "${OUTDIR}/tcp_uplink.txt"; then
-  TCP_UP_STATUS="PASS"
+if [[ "${SERVER_MODE}" == "public" ]]; then
+  log "Public mode TCP: running reverse-mode baseline test"
+  TCP_UP_STATUS="INFO_ONLY"
+  echo "Public server mode: uplink TCP test skipped" > "${OUTDIR}/tcp_uplink.txt"
+
+  if run_cmd iperf3 -c "${TCP_SERVER}" -p "${TCP_PORT}" -t "${TCP_DURATION}" -R \
+     | tee "${OUTDIR}/tcp_downlink.txt"; then
+    TCP_DOWN_STATUS="PASS"
+  else
+    abort_if_iperf_connectivity_failed "${OUTDIR}/tcp_downlink.txt" "Public TCP baseline test"
+    if mark_if_iperf_inconclusive_failed "${OUTDIR}/tcp_downlink.txt" "Public TCP baseline test"; then
+      TCP_DOWN_STATUS="INCONCLUSIVE"
+    fi
+  fi
+else
+  log "Private mode TCP: running uplink test"
+  if run_cmd iperf3 -c "${TCP_SERVER}" -p "${TCP_PORT}" -P "${PARALLEL}" -t "${TCP_DURATION}" \
+     | tee "${OUTDIR}/tcp_uplink.txt"; then
+    TCP_UP_STATUS="PASS"
+  else
+    abort_if_iperf_connectivity_failed "${OUTDIR}/tcp_uplink.txt" "Private TCP uplink test"
+    if mark_if_iperf_inconclusive_failed "${OUTDIR}/tcp_uplink.txt" "Private TCP uplink test"; then
+      TCP_UP_STATUS="INCONCLUSIVE"
+    fi
+  fi
+
+  if (( ! TEST_INCONCLUSIVE )); then
+    log "Private mode TCP: running downlink test"
+    if run_cmd iperf3 -c "${TCP_SERVER}" -p "${TCP_PORT}" -P "${PARALLEL}" -t "${TCP_DURATION}" -R \
+       | tee "${OUTDIR}/tcp_downlink.txt"; then
+      TCP_DOWN_STATUS="PASS"
+    else
+      abort_if_iperf_connectivity_failed "${OUTDIR}/tcp_downlink.txt" "Private TCP downlink test"
+      if mark_if_iperf_inconclusive_failed "${OUTDIR}/tcp_downlink.txt" "Private TCP downlink test"; then
+        TCP_DOWN_STATUS="INCONCLUSIVE"
+      fi
+    fi
+  else
+    log "Skipping remaining TCP tests due to inconclusive result"
+    echo "Skipped due to earlier inconclusive TCP result" > "${OUTDIR}/tcp_downlink.txt"
+    TCP_DOWN_STATUS="INCONCLUSIVE"
+  fi
 fi
 
-log "TCP Downlink Test (Reverse Mode)"
-if run_cmd iperf3 -c "${IPERF_SERVER}" -P "${PARALLEL}" -t "${TCP_DURATION}" -R \
-  | tee "${OUTDIR}/tcp_downlink.txt"; then
-  TCP_DOWN_STATUS="PASS"
-fi
-
-############################################################
-# UDP Ceiling Discovery
-############################################################
-log "UDP Ceiling Discovery"
+# ---------------- UDP Discovery ----------------
 : > "${OUTDIR}/udp_ceiling_search.txt"
-
-UDP_STATUS="INCONCLUSIVE"
-UDP_FAIL_RATE_MBPS=""
-LAST_UDP_TARGET_MBPS=""
-LAST_UDP_BITRATE_MBPS=""
-LAST_UDP_JITTER_MS=""
-LAST_UDP_LOSS_PCT=""
-LAST_UDP_STATUS=""
-LAST_UDP_OUTFILE=""
+UDP_STATUS="FAIL"
+UDP_CEILING_MBPS=""
+UDP_FIRST_FAIL_MBPS="${UDP_FIRST_FAIL_MBPS:-}"
+UDP_EXACT_CEILING_MBPS=""
+UDP_LOWER_BOUND_MBPS=""
 
 udp_probe() {
-  local rate_mbps="$1"
-  local duration="$2"
-  local label="$3"
-  local outfile="${OUTDIR}/${label}.txt"
-  local receiver_line
+  local rate="$1" dur="$2" tag="$3"
+  local outfile="${OUTDIR}/${tag}.txt"
 
-  log "UDP Probe (${label} at ${rate_mbps} Mbps for ${duration}s)"
+  log "UDP probe ${rate} Mbps for ${dur}s"
 
-  if ! timeout "${IPERF_TIMEOUT_SEC}" iperf3 \
-    -c "${IPERF_SERVER}" \
-    -u -b "${rate_mbps}M" \
-    -t "${duration}" \
+  timeout "${IPERF_TIMEOUT_SEC}" iperf3 \
+    -c "${UDP_SERVER}" \
+    -p "${UDP_PORT}" \
+    -u -b "${rate}M" \
+    -t "${dur}" \
     -l "${UDP_PAYLOAD_BYTES}" \
-    | tee "${outfile}"; then
-    echo "${label}: FAIL (timeout)" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-    LAST_UDP_TARGET_MBPS="${rate_mbps}"
-    LAST_UDP_BITRATE_MBPS=""
-    LAST_UDP_JITTER_MS=""
-    LAST_UDP_LOSS_PCT=""
-    LAST_UDP_STATUS="FAIL"
-    LAST_UDP_OUTFILE="${outfile}"
-    return 1
-  fi
+    $( (( IPERF_JSON )) && echo "--json" ) \
+    | tee "${outfile}" || {
+      abort_if_iperf_connectivity_failed "${outfile}" "UDP probe ${rate} Mbps"
+      if mark_if_iperf_inconclusive_failed "${outfile}" "UDP probe ${rate} Mbps"; then
+        return 2
+      fi
+      return 1
+    }
 
-  receiver_line=$(awk '/receiver$/ { line=$0 } END { print line }' "${outfile}")
-  if [[ -z "${receiver_line}" ]]; then
-    echo "${label}: unable to parse receiver summary" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-    LAST_UDP_TARGET_MBPS="${rate_mbps}"
-    LAST_UDP_BITRATE_MBPS=""
-    LAST_UDP_JITTER_MS=""
-    LAST_UDP_LOSS_PCT=""
-    LAST_UDP_STATUS="PARSE_ERROR"
-    LAST_UDP_OUTFILE="${outfile}"
-    return 2
-  fi
+  local line
+  line=$(awk '
+    /receiver/ && /Mbits\/sec/ { last=$0 }
+    END { print last }
+  ' "${outfile}")
 
-  if [[ "${receiver_line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec[[:space:]]+([0-9.]+)[[:space:]]+ms[[:space:]]+[0-9]+/[0-9]+[[:space:]]+\(([0-9.]+)%\)[[:space:]]+receiver$ ]]; then
-    LAST_UDP_TARGET_MBPS="${rate_mbps}"
-    LAST_UDP_BITRATE_MBPS="${BASH_REMATCH[1]}"
-    LAST_UDP_JITTER_MS="${BASH_REMATCH[2]}"
-    LAST_UDP_LOSS_PCT="${BASH_REMATCH[3]}"
-    LAST_UDP_OUTFILE="${outfile}"
-  else
-    echo "${label}: unable to parse metrics from '${receiver_line}'" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-    LAST_UDP_TARGET_MBPS="${rate_mbps}"
-    LAST_UDP_BITRATE_MBPS=""
-    LAST_UDP_JITTER_MS=""
-    LAST_UDP_LOSS_PCT=""
-    LAST_UDP_STATUS="PARSE_ERROR"
-    LAST_UDP_OUTFILE="${outfile}"
-    return 2
-  fi
+  [[ "${line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec.*\(([0-9.]+)%\) ]] || return 1
 
-  if awk -v loss="${LAST_UDP_LOSS_PCT}" -v max_loss="${UDP_MAX_LOSS_PCT}" -v achieved="${LAST_UDP_BITRATE_MBPS}" -v target="${rate_mbps}" -v min_delivery="${UDP_MIN_DELIVERY_PCT}" 'BEGIN { exit ! (loss <= max_loss && achieved >= (target * min_delivery / 100.0)) }'; then
-    LAST_UDP_STATUS="PASS"
-    echo "${label}: PASS target=${rate_mbps}Mbps achieved=${LAST_UDP_BITRATE_MBPS}Mbps loss=${LAST_UDP_LOSS_PCT}% jitter=${LAST_UDP_JITTER_MS}ms" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-    return 0
-  fi
+  local achieved="${BASH_REMATCH[1]}"
+  local loss="${BASH_REMATCH[2]}"
 
-  LAST_UDP_STATUS="FAIL"
-  echo "${label}: FAIL target=${rate_mbps}Mbps achieved=${LAST_UDP_BITRATE_MBPS}Mbps loss=${LAST_UDP_LOSS_PCT}% jitter=${LAST_UDP_JITTER_MS}ms" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  return 1
+  awk -v a="${achieved}" -v r="${rate}" -v l="${loss}" \
+      -v maxl="${UDP_MAX_LOSS_PCT}" -v mind="${UDP_MIN_DELIVERY_PCT}" \
+      'BEGIN { exit !(l<=maxl && a >= (r*mind/100)) }'
 }
 
-find_udp_ceiling() {
-  local low=0
-  local high="${UDP_INITIAL_RATE_MBPS}"
-  local next_high
-  local mid
-  local final_fail_rate
+low=0
+high="${UDP_INITIAL_RATE_MBPS}"
 
-  : > "${OUTDIR}/udp_ceiling_search.txt"
-
-  echo "UDP ceiling search settings:" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Initial rate: ${UDP_INITIAL_RATE_MBPS} Mbps" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Max rate: ${UDP_MAX_RATE_MBPS} Mbps" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Probe duration: ${UDP_PROBE_DURATION}s" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Confirmation duration: ${UDP_CONFIRM_DURATION}s" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Precision: ${UDP_PRECISION_MBPS} Mbps" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Max loss: ${UDP_MAX_LOSS_PCT}%" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- Min delivery: ${UDP_MIN_DELIVERY_PCT}% of target" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "- UDP payload: ${UDP_PAYLOAD_BYTES} bytes" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-  echo "" | tee -a "${OUTDIR}/udp_ceiling_search.txt"
-
-  while true; do
-    udp_probe "${high}" "${UDP_PROBE_DURATION}" "udp_probe_${high}m"
-    case "${LAST_UDP_STATUS}" in
-      PASS)
-        low="${high}"
-        if (( high >= UDP_MAX_RATE_MBPS )); then
-          break
-        fi
-        next_high=$(( high * 2 ))
-        if (( next_high > UDP_MAX_RATE_MBPS )); then
-          next_high="${UDP_MAX_RATE_MBPS}"
-        fi
-        if (( next_high == high )); then
-          break
-        fi
-        high="${next_high}"
-        ;;
-      FAIL)
-        break
-        ;;
-      *)
-        return 2
-        ;;
-    esac
+if (( TEST_INCONCLUSIVE )); then
+  log "Skipping UDP due to earlier inconclusive result"
+  UDP_STATUS="INCONCLUSIVE"
+elif [[ "${SERVER_MODE}" == "public" ]]; then
+  log "Public mode UDP: running informational probe only"
+  if udp_probe "${LIVESTREAM_TARGET_MBPS}" "${UDP_INFO_PROBE_DURATION}" \
+       "udp_info_${LIVESTREAM_TARGET_MBPS}m"; then
+    echo "INFO RATE ${LIVESTREAM_TARGET_MBPS} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
+  else
+    rc=$?
+    if (( rc == 2 )); then
+      UDP_STATUS="INCONCLUSIVE"
+    else
+      echo "INFO RATE ${LIVESTREAM_TARGET_MBPS} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
+    fi
+  fi
+  [[ "${UDP_STATUS}" == "FAIL" ]] && UDP_STATUS="INFO_ONLY"
+else
+  log "Private mode UDP: discovering ceiling"
+  while (( high <= UDP_MAX_RATE_MBPS )); do
+    if udp_probe "${high}" "${UDP_PROBE_DURATION}" "udp_probe_${high}m"; then
+      echo "RATE ${high} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
+      low="${high}"
+      next=$(( high * 2 ))
+      (( next > UDP_MAX_RATE_MBPS )) && next="${UDP_MAX_RATE_MBPS}"
+      (( next == high )) && break
+      high="${next}"
+    else
+      rc=$?
+      if (( rc == 2 )); then
+        UDP_STATUS="INCONCLUSIVE"
+      else
+        echo "RATE ${high} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
+      fi
+      break
+    fi
   done
 
-  if (( low == 0 )) && [[ "${LAST_UDP_STATUS}" != "FAIL" ]]; then
-    return 2
-  fi
-
-  if (( low < high )); then
+  if [[ "${UDP_STATUS}" != "INCONCLUSIVE" ]] && (( low > 0 )); then
     while (( high - low > UDP_PRECISION_MBPS )); do
-      mid=$(( (low + high + 1) / 2 ))
-      udp_probe "${mid}" "${UDP_PROBE_DURATION}" "udp_probe_${mid}m"
-      case "${LAST_UDP_STATUS}" in
-        PASS)
-          low="${mid}"
-          ;;
-        FAIL)
+      mid=$(( (low + high) / 2 ))
+      if udp_probe "${mid}" "${UDP_PROBE_DURATION}" "udp_probe_${mid}m"; then
+        echo "RATE ${mid} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
+        low="${mid}"
+      else
+        rc=$?
+        if (( rc == 2 )); then
+          UDP_STATUS="INCONCLUSIVE"
+          break
+        else
+          echo "RATE ${mid} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
           high=$(( mid - 1 ))
-          ;;
-        *)
-          return 2
-          ;;
-      esac
+        fi
+      fi
     done
-  fi
 
-  UDP_CEILING_MBPS="${low}"
+    if [[ "${UDP_STATUS}" != "INCONCLUSIVE" ]]; then
+      UDP_CEILING_MBPS="${low}"
+      UDP_LOWER_BOUND_MBPS="${low}"
+      PROOF_RATE=$(( UDP_CEILING_MBPS + UDP_PRECISION_MBPS ))
 
-  if (( UDP_CEILING_MBPS < UDP_MAX_RATE_MBPS )); then
-    final_fail_rate=$(( UDP_CEILING_MBPS + UDP_PRECISION_MBPS ))
-    udp_probe "${final_fail_rate}" "${UDP_PROBE_DURATION}" "udp_ceiling_fail_${final_fail_rate}m"
-    if [[ "${LAST_UDP_STATUS}" == "FAIL" ]]; then
-      UDP_FAIL_RATE_MBPS="${final_fail_rate}"
-    else
-      UDP_FAIL_RATE_MBPS=""
+      if (( PROOF_RATE <= UDP_MAX_RATE_MBPS )); then
+        if udp_probe "${PROOF_RATE}" "${UDP_PROBE_DURATION}" "udp_probe_plus${PROOF_RATE}m"; then
+          UDP_STATUS="LOWER_BOUND"
+          UDP_LOWER_BOUND_MBPS="${PROOF_RATE}"
+        else
+          rc=$?
+          if (( rc == 2 )); then
+            UDP_STATUS="INCONCLUSIVE"
+          else
+            UDP_FIRST_FAIL_MBPS="${PROOF_RATE}"
+            if udp_probe "${UDP_CEILING_MBPS}" "${UDP_CONFIRM_DURATION}" \
+                 "udp_ceiling_confirm_${UDP_CEILING_MBPS}m"; then
+              UDP_STATUS="PASS"
+              UDP_EXACT_CEILING_MBPS="${UDP_CEILING_MBPS}"
+            else
+              rc=$?
+              if (( rc == 2 )); then
+                UDP_STATUS="INCONCLUSIVE"
+              else
+                UDP_STATUS="FAIL"
+              fi
+            fi
+          fi
+        fi
+      else
+        UDP_STATUS="LOWER_BOUND"
+      fi
     fi
-  else
-    UDP_FAIL_RATE_MBPS=""
   fi
-
-  if (( UDP_CEILING_MBPS == 0 )); then
-    return 3
-  fi
-
-  udp_probe "${UDP_CEILING_MBPS}" "${UDP_CONFIRM_DURATION}" "udp_ceiling_confirm_${UDP_CEILING_MBPS}m"
-  if [[ "${LAST_UDP_STATUS}" != "PASS" ]]; then
-    return 3
-  fi
-
-  {
-    echo "UDP ceiling summary"
-    echo "Ceiling rate: ${UDP_CEILING_MBPS} Mbps"
-    if [[ -n "${UDP_FAIL_RATE_MBPS}" ]]; then
-      echo "First failing rate: ${UDP_FAIL_RATE_MBPS} Mbps"
-    else
-      echo "First failing rate: not observed up to ${UDP_MAX_RATE_MBPS} Mbps"
-    fi
-    echo "Confirmation duration: ${UDP_CONFIRM_DURATION}s"
-    echo "Confirmed bitrate: ${LAST_UDP_BITRATE_MBPS} Mbps"
-    echo "Confirmed loss: ${LAST_UDP_LOSS_PCT}%"
-    echo "Confirmed jitter: ${LAST_UDP_JITTER_MS} ms"
-    echo "UDP payload used: ${UDP_PAYLOAD_BYTES} bytes"
-    echo "Pass criteria: loss <= ${UDP_MAX_LOSS_PCT}% and achieved bitrate >= ${UDP_MIN_DELIVERY_PCT}% of target"
-    echo "Confirmation file: ${LAST_UDP_OUTFILE}"
-  } | tee "${OUTDIR}/udp_ceiling_summary.txt"
-}
-
-if find_udp_ceiling; then
-  UDP_STATUS="PASS"
-else
-  UDP_STATUS="FAIL"
 fi
 
-############################################################
-# Summary Export
-############################################################
-cat > "${OUTDIR}/summary.env" <<EOF
-TEST_LOCATION=${TEST_LOCATION}
-TCP_UP_STATUS=${TCP_UP_STATUS}
-TCP_DOWN_STATUS=${TCP_DOWN_STATUS}
-UDP_STATUS=${UDP_STATUS}
-UDP_CEILING_MBPS=${UDP_CEILING_MBPS}
-UDP_FIRST_FAIL_MBPS=${UDP_FAIL_RATE_MBPS}
-PATH_MTU=${PATH_MTU:-}
-PATH_MTU_PAYLOAD=${PATH_MTU_PAYLOAD:-}
-UDP_PAYLOAD_BYTES=${UDP_PAYLOAD_BYTES}
-EOF
+# ---------------- Livestream Readiness ----------------
+LIVESTREAM_STATUS="NOT READY"
+LIVESTREAM_BASIS="TCP uplink failed or UDP target not proven"
+LIVESTREAM_PROVEN_MBPS=0
 
+if [[ -n "${UDP_EXACT_CEILING_MBPS}" ]]; then
+  LIVESTREAM_PROVEN_MBPS="${UDP_EXACT_CEILING_MBPS}"
+elif [[ -n "${UDP_LOWER_BOUND_MBPS}" ]]; then
+  LIVESTREAM_PROVEN_MBPS="${UDP_LOWER_BOUND_MBPS}"
+fi
+
+# TCP downlink failures do NOT block livestream readiness.
+# Livestream workloads are uplink-dominated; downlink is informational.
+if [[ "${SERVER_MODE}" == "public" ]]; then
+  if (( TEST_INCONCLUSIVE )) || [[ "${TCP_DOWN_STATUS}" == "INCONCLUSIVE" || "${UDP_STATUS}" == "INCONCLUSIVE" ]]; then
+    LIVESTREAM_STATUS="INCONCLUSIVE"
+    LIVESTREAM_BASIS="${TEST_INCONCLUSIVE_REASON:-Public-mode testing could not complete reliably}"
+  else
+    LIVESTREAM_STATUS="ESTIMATED"
+    LIVESTREAM_BASIS="Public reverse-mode TCP baseline and informational public UDP probe only"
+  fi
+else
+  if (( TEST_INCONCLUSIVE )) || [[ "${TCP_UP_STATUS}" == "INCONCLUSIVE" || "${TCP_DOWN_STATUS}" == "INCONCLUSIVE" || "${UDP_STATUS}" == "INCONCLUSIVE" ]]; then
+    LIVESTREAM_STATUS="INCONCLUSIVE"
+    LIVESTREAM_BASIS="${TEST_INCONCLUSIVE_REASON:-Private-mode testing could not complete reliably}"
+  elif [[ "${TCP_UP_STATUS}" == "PASS" ]]; then
+    if awk -v proven="${LIVESTREAM_PROVEN_MBPS}" -v target="${LIVESTREAM_TARGET_MBPS}" \
+         'BEGIN { exit !(proven >= target) }'; then
+      if [[ "${UDP_STATUS}" == "PASS" ]]; then
+        LIVESTREAM_STATUS="READY"
+        LIVESTREAM_BASIS="Confirmed UDP ceiling ${UDP_EXACT_CEILING_MBPS} Mbps and TCP uplink passed"
+      elif [[ "${UDP_STATUS}" == "LOWER_BOUND" ]]; then
+        LIVESTREAM_STATUS="READY"
+        LIVESTREAM_BASIS="Proven UDP lower bound ${UDP_LOWER_BOUND_MBPS} Mbps meets ${LIVESTREAM_TARGET_MBPS} Mbps target and TCP uplink passed"
+      else
+        LIVESTREAM_STATUS="NOT READY"
+        LIVESTREAM_BASIS="Private mode UDP certification did not produce a usable ceiling"
+      fi
+    else
+      LIVESTREAM_STATUS="NOT READY"
+      LIVESTREAM_BASIS="Proven uplink ${LIVESTREAM_PROVEN_MBPS} Mbps is below ${LIVESTREAM_TARGET_MBPS} Mbps target"
+    fi
+  fi
+fi
+
+# ---------------- Summary ----------------
 cat > "${OUTDIR}/summary.txt" <<EOF
 ${TOOL_NAME} ${TOOL_VERSION}
 
 Location: ${TEST_LOCATION}
+Server Mode: ${SERVER_MODE}
+Interface: ${PATH_INTERFACE}
+
+TCP Endpoint: ${TCP_SERVER}:${TCP_PORT}
+UDP Endpoint: ${UDP_SERVER}:${UDP_PORT}
 
 TCP Uplink:   ${TCP_UP_STATUS}
 TCP Downlink: ${TCP_DOWN_STATUS}
 
-Path MTU:         ${PATH_MTU:-unknown} bytes
-MTU DF Payload:   ${PATH_MTU_PAYLOAD:-unknown} bytes
-UDP Payload Used: ${UDP_PAYLOAD_BYTES} bytes
+Livestream Readiness: ${LIVESTREAM_STATUS}
+Livestream Target:    ${LIVESTREAM_TARGET_MBPS} Mbps
+Livestream Basis:     ${LIVESTREAM_BASIS}
 
-UDP Ceiling Status:     ${UDP_STATUS}
-UDP Lossless Ceiling:  ${UDP_CEILING_MBPS} Mbps
-First Observed Failure: ${UDP_FAIL_RATE_MBPS:-not observed}
+UDP Status:          ${UDP_STATUS}
+UDP Mode Note:       $( [[ "${SERVER_MODE}" == "public" ]] && echo "Public informational probe only" || echo "Certified private ceiling test" )
+UDP Exact Ceiling:   ${UDP_EXACT_CEILING_MBPS:-none} Mbps
+UDP Lower Bound:     ${UDP_LOWER_BOUND_MBPS:-none} Mbps
+UDP First Fail:      ${UDP_FIRST_FAIL_MBPS:-not observed}
+
+Path MTU:            ${PATH_MTU:-unknown}
+UDP Payload:         ${UDP_PAYLOAD_BYTES}
 EOF
 
-############################################################
-# Completion
-############################################################
 log "Test Run Complete"
 echo "Results saved to: ${OUTDIR}"
+echo ""
+echo "Simple Report"
+echo "-------------"
+cat "${OUTDIR}/summary.txt"
