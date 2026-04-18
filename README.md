@@ -1,6 +1,8 @@
-# iperf3 Full Test Automation (Windows Git Bash)
+# iperf3 Uplink Characterization Tool (Windows Git Bash)
 
 This repository provides a **Git Bash–friendly automation script** for running a complete, carrier‑grade network diagnostic test suite using `iperf3` on **Windows**. The script executes TCP, reverse‑TCP, and UDP tests, along with routing and MTU diagnostics, and saves all results in a clean, timestamped directory suitable for **carrier escalation**.
+
+The canonical script in this repository is `iperf_uplink_test.sh`.
 
 ---
 
@@ -34,7 +36,7 @@ Before running the script, ensure the following are installed:
 
 ## Files Provided
 
-- `iperf_full_test.sh` – Main automation script
+- `iperf_uplink_test.sh` – Main automation script
 - `README.md` – This documentation
 
 ---
@@ -44,21 +46,20 @@ Before running the script, ensure the following are installed:
 When executed, the script performs the following steps:
 
 ### 1. Environment Setup
+- Prompts for a test location and short description
 - Creates a timestamped output directory:  
-  `iperf_test_YYYY-MM-DD_HH-MM-SS/`
+  `iperf_test_<Location>_YYYY-MM-DD_HH-MM-SS/`
 
 ### 2. Routing & Path Diagnostics
 - Captures `route print`
 - Runs `tracert -d` to the iperf server
-- Performs MTU / PMTU tests using DF pings at:
-  - 1472 bytes
-  - 1400 bytes
-  - 1300 bytes
+- Performs path MTU discovery using DF ICMP binary search
+- Selects an MTU-safe UDP payload size for the UDP ceiling tests
 
 ### 3. Throughput Testing (iperf3)
 
 #### TCP
-- Uplink test (`-P 4`, 180 seconds)
+- Uplink test (`-P 4`, 60 seconds)
 - Downlink test using reverse mode (`-R`)
 
 #### UDP
@@ -77,21 +78,21 @@ When executed, the script performs the following steps:
 
 ### 1. Save the Script
 
-Ensure `iperf_full_test.sh` is saved in a working directory.
+Ensure `iperf_uplink_test.sh` is saved in a working directory.
 
 ### 2. Make Executable (first run only)
 
 ```bash
-chmod +x iperf_full_test.sh
+chmod +x iperf_uplink_test.sh
 ```
 
 ### 3. Run the Full Test Suite
 
 ```bash
-./iperf_full_test.sh
+./iperf_uplink_test.sh
 ```
 
-The script requires no interactive input. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10–15 minutes**.
+The script prompts for a test location and description, then runs the full characterization suite. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10–15 minutes**.
 
 ---
 
@@ -100,19 +101,22 @@ The script requires no interactive input. Runtime depends on how many UDP probe 
 After completion, you will have a directory similar to:
 
 ```
-iperf_test_2026-04-18_01-42-10/
+iperf_test_Home_2026-04-18_10-16-13/
+├── test_metadata.txt
 ├── run.log
 ├── route_print.txt
 ├── tracert.txt
-├── mtu_tests.txt
+├── mtu_discovery.txt
 ├── tcp_uplink.txt
 ├── tcp_downlink.txt
 ├── udp_ceiling_search.txt
 ├── udp_ceiling_summary.txt
+├── summary.env
+├── summary.txt
 ├── udp_probe_20m.txt
-├── udp_probe_40m.txt
-├── udp_ceiling_fail_41m.txt
-└── udp_ceiling_confirm_40m.txt
+├── udp_probe_10m.txt
+├── udp_ceiling_fail_4m.txt
+└── udp_ceiling_confirm_3m.txt
 ```
 
 Probe file names vary based on the discovered ceiling. The final summary is written to `udp_ceiling_summary.txt`.
