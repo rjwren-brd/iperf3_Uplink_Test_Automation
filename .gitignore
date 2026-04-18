@@ -1,0 +1,3 @@
+iperf_test_*/
+*.log
+*.tmp
