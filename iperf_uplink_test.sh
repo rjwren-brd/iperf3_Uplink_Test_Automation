@@ -15,13 +15,17 @@ SCRIPT_START_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 # ---------------- Config ----------------
 SERVER_MODE="private"
 
-PRIVATE_SERVER="172.25.70.42"
+PRIVATE_SERVER="13.92.28.242"
 PRIVATE_PORT=5201
 
-PUBLIC_TCP_SERVER="iperf.he.net"
+# ---------------- Public iPerf Servers ----------------
+# TCP-focused public server
+PUBLIC_TCP_SERVER="13.92.28.242"
 PUBLIC_TCP_PORT=5201
-PUBLIC_UDP_SERVER="speedtest.serverius.net"
-PUBLIC_UDP_PORT=5002
+
+# UDP-capable public server
+PUBLIC_UDP_SERVER="13.92.28.242"
+PUBLIC_UDP_PORT=5201
 
 PARALLEL=4
 TCP_DURATION=60

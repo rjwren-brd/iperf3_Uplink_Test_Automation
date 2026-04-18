@@ -37,20 +37,21 @@ Before running the script, ensure the following are installed:
 
 The script requires an explicit operating mode near the top of `iperf_uplink_test.sh`:
 
-- `SERVER_MODE="private"` uses a private RFC1918 iPerf3 server for authoritative testing
-- `SERVER_MODE="public"` uses public iPerf3 infrastructure for estimation only
+- `SERVER_MODE="private"` uses the controlled server path for authoritative testing semantics
+- `SERVER_MODE="public"` uses the public/estimation test flow semantics
 
 Endpoint selection is mode-aware:
 
-- Private mode uses one private server for both TCP and UDP
-- Public mode uses a TCP-focused public server and a separate UDP-capable public server
+- Private mode uses one server for both TCP and UDP
+- Public mode uses separately configurable TCP and UDP endpoints
 
-Current built-in public endpoints:
+Current built-in configured endpoints:
 
-- TCP: `iperf.he.net:5201`
-- UDP: `speedtest.serverius.net:5002`
+- Private: `13.92.28.242:5201`
+- Public TCP: `13.92.28.242:5201`
+- Public UDP: `13.92.28.242:5201`
 
-This separation is intentional. Public servers are not treated as authoritative for private-style ceiling certification.
+This separation is intentional. The same host can be used in both modes, but the test semantics remain different: `private` mode performs full certification-style UDP ceiling logic, while `public` mode remains informational and estimation-focused.
 
 ## Files Provided
 
@@ -124,7 +125,7 @@ chmod +x iperf_uplink_test.sh
 
 The script prompts for a test location and description, then runs the full characterization suite. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10-15 minutes**.
 
-Before running in the field, set `SERVER_MODE` in `iperf_uplink_test.sh` to either `private` or `public` based on whether your private test server is reachable.
+Before running in the field, set `SERVER_MODE` in `iperf_uplink_test.sh` to either `private` or `public` based on whether you want certification-style testing or estimation-style testing.
 
 Optional config flags near the top of the script include:
 
@@ -212,10 +213,10 @@ This allows **location-dependent issues** to be conclusively identified.
 - UDP receive behavior depends on firewall policy at the iperf server
 - TCP results are the authoritative indicator of uplink health
 - In `private` mode, the UDP ceiling is considered a pass when packet loss is 0% and delivered bitrate is at least 99% of the offered rate
-- In `public` mode, livestream readiness is reported as `ESTIMATED` because no authoritative private-style UDP ceiling is attempted
+- In `public` mode, livestream readiness is reported as `ESTIMATED` because no authoritative private-style UDP ceiling is attempted, even if the configured host is your own VPS
 - TCP downlink is informational for livestream readiness; readiness decisions are uplink-focused
 - Inconclusive results are intentionally separated from real connectivity failures so server-side busy conditions are not mislabeled as network failures
-- A private RFC1918 server can only be tested directly when it is reachable over LAN, VPN, tunnel, or other deliberate exposure
+- If you point both modes at the same VPS, the operational difference is still meaningful: `private` mode certifies a ceiling, `public` mode only estimates readiness
 
 ## License / Usage
 
