@@ -16,6 +16,7 @@ The script is designed to:
 - ✅ Generate artifacts appropriate for **Tier 2 / Network Engineering review**
 - ✅ Show a simple end-of-run report in the terminal
 - ✅ Report a basic **livestream readiness** verdict from measured results
+- ✅ Let the operator choose a **per-run livestream target bitrate**
 - ✅ Separate **public estimation** from **private certification** explicitly
 - ✅ Distinguish **hard connectivity failures** from **inconclusive server-side failures**
 - ✅ Show live stage progress during a run
@@ -64,7 +65,7 @@ When executed, the script performs the following steps:
 
 ### 1. Environment Setup
 
-- Prompts for a test location and short description
+- Prompts for a test location, short description, and per-run livestream target bitrate
 - Creates a timestamped output directory:  
   `iperf_test_<Location>_YYYY-MM-DD_HH-MM-SS/`
 
@@ -88,7 +89,7 @@ When executed, the script performs the following steps:
 
 #### UDP
 
-- `private` mode starts at 20 Mbps and ramps up until loss or under-delivery appears
+- `private` mode starts at 2 Mbps and ramps up until loss or under-delivery appears
 - `private` mode uses binary search to find the highest passing rate to 1 Mbps precision
 - `private` mode runs a final full-duration confirmation at the discovered ceiling
 - `private` mode records the first failing rate above the ceiling when observed
@@ -123,14 +124,21 @@ chmod +x iperf_uplink_test.sh
 ./iperf_uplink_test.sh
 ```
 
-The script prompts for a test location and description, then runs the full characterization suite. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10-15 minutes**.
+The script prompts for a test location, description, and a livestream target bitrate between `2` and `80` Mbps, then runs the full characterization suite. Press Enter at the bitrate prompt to use the default `8 Mbps`. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10-15 minutes**.
 
 Before running in the field, set `SERVER_MODE` in `iperf_uplink_test.sh` to either `private` or `public` based on whether you want certification-style testing or estimation-style testing.
 
 Optional config flags near the top of the script include:
 
-- `LIVESTREAM_TARGET_MBPS` to set the readiness target bitrate
 - `IPERF_JSON=0|1` to prepare for future JSON-based parsing
+
+Current bitrate tuning is intentionally conservative for cellular and fixed-wireless uplinks:
+
+- `UDP_INITIAL_RATE_MBPS=2`
+- Runtime bitrate prompt range: `2-80 Mbps`
+- Default prompted bitrate: `8 Mbps`
+
+This means private mode proves the path starting at `2 Mbps`, and public mode performs its informational UDP check at the bitrate selected at runtime.
 
 ## Output Structure
 

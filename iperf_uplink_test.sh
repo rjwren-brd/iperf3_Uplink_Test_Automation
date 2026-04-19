@@ -4,12 +4,11 @@ set -o pipefail
 
 # ---------------- Metadata ----------------
 TOOL_NAME="iperf Uplink Characterization Tool"
-# v1.6 changes:
-# - Safer UDP payload sizing
-# - Hardened connectivity error detection
-# - More robust UDP receiver parsing
-# - Explicit TCP downlink readiness semantics
-TOOL_VERSION="v1.6"
+# v1.7 changes:
+# - Runtime-selectable livestream target bitrate (2-80 Mbps)
+# - Lower UDP search floor for weak uplinks
+# - Livestream target recorded in test metadata
+TOOL_VERSION="v1.7"
 SCRIPT_START_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 
 # ---------------- Config ----------------
@@ -30,7 +29,7 @@ PUBLIC_UDP_PORT=5201
 PARALLEL=4
 TCP_DURATION=60
 
-UDP_INITIAL_RATE_MBPS=20
+UDP_INITIAL_RATE_MBPS=2
 UDP_MAX_RATE_MBPS=200
 UDP_PROBE_DURATION=20
 UDP_CONFIRM_DURATION=60
@@ -40,7 +39,7 @@ UDP_INFO_PROBE_DURATION=15
 UDP_MAX_LOSS_PCT=0
 UDP_MIN_DELIVERY_PCT=99
 IPERF_TIMEOUT_SEC=120
-LIVESTREAM_TARGET_MBPS=20
+LIVESTREAM_TARGET_MBPS_DEFAULT=8
 # Optional: structured parsing (future-safe)
 IPERF_JSON=0
 
@@ -66,8 +65,16 @@ esac
 # ---------------- Operator Input ----------------
 read -rp "Test location (e.g. Church, Home): " TEST_LOCATION
 read -rp "Test description: " TEST_DESCRIPTION
+read -rp "Livestream target bitrate in Mbps (2-80) [${LIVESTREAM_TARGET_MBPS_DEFAULT}]: " LIVESTREAM_TARGET_MBPS
 TEST_LOCATION=${TEST_LOCATION:-unspecified}
 TEST_DESCRIPTION=${TEST_DESCRIPTION:-none}
+LIVESTREAM_TARGET_MBPS=${LIVESTREAM_TARGET_MBPS:-${LIVESTREAM_TARGET_MBPS_DEFAULT}}
+
+while ! [[ "${LIVESTREAM_TARGET_MBPS}" =~ ^[0-9]+$ ]] || (( LIVESTREAM_TARGET_MBPS < 2 || LIVESTREAM_TARGET_MBPS > 80 )); do
+  echo "Invalid bitrate. Enter an integer between 2 and 80 Mbps." >&2
+  read -rp "Livestream target bitrate in Mbps (2-80) [${LIVESTREAM_TARGET_MBPS_DEFAULT}]: " LIVESTREAM_TARGET_MBPS
+  LIVESTREAM_TARGET_MBPS=${LIVESTREAM_TARGET_MBPS:-${LIVESTREAM_TARGET_MBPS_DEFAULT}}
+done
 
 OUTDIR="iperf_test_${TEST_LOCATION}_${SCRIPT_START_TS}"
 mkdir -p "${OUTDIR}"
@@ -141,6 +148,7 @@ TCP Endpoint: ${TCP_SERVER}:${TCP_PORT}
 UDP Endpoint: ${UDP_SERVER}:${UDP_PORT}
 Host: $(hostname)
 User: $(whoami)
+Livestream Target: ${LIVESTREAM_TARGET_MBPS} Mbps
 EOF
 
 # ---------------- Path Evidence ----------------
