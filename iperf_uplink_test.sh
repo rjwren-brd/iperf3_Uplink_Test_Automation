@@ -2,13 +2,29 @@
 set -u
 set -o pipefail
 
+# Pre-flight dependency check
+command -v iperf3 &>/dev/null || { echo "ERROR: iperf3 not found in PATH" >&2; exit 1; }
+command -v timeout &>/dev/null || { echo "ERROR: timeout utility not found in PATH" >&2; exit 1; }
+
+# UDP probe return codes (explicit constants)
+UDP_PROBE_PASS=0
+UDP_PROBE_FAIL=1
+UDP_PROBE_INCONCLUSIVE=2
+
+# UDP Status states documentation:
+#   PASS           = Exact ceiling confirmed (100 Mbps proved, 101+ Mbps failed)
+#   LOWER_BOUND    = Lower bound proven (100 Mbps passes, but 101 Mbps not tested due to limit)
+#   INFO_ONLY      = Informational probe only (public mode with target bitrate)
+#   INCONCLUSIVE   = Test could not complete reliably (server busy, connectivity issues)
+#   FAIL           = No valid ceiling found
+
 # ---------------- Metadata ----------------
 TOOL_NAME="iperf Uplink Characterization Tool"
-# v1.7 changes:
-# - Runtime-selectable livestream target bitrate (2-80 Mbps)
-# - Lower UDP search floor for weak uplinks
-# - Livestream target recorded in test metadata
-TOOL_VERSION="v1.7"
+# v1.8 changes:
+# - Auto-discovery mode: finds optimal sustainable bitrate (no target prompt)
+# - Reports achievable rates for common streaming bitrates
+# - Simplified output focused on discovered ceiling
+TOOL_VERSION="v1.8"
 SCRIPT_START_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 
 # ---------------- Config ----------------
@@ -39,9 +55,11 @@ UDP_INFO_PROBE_DURATION=15
 UDP_MAX_LOSS_PCT=0
 UDP_MIN_DELIVERY_PCT=99
 IPERF_TIMEOUT_SEC=120
-LIVESTREAM_TARGET_MBPS_DEFAULT=8
 # Optional: structured parsing (future-safe)
 IPERF_JSON=0
+
+# Auto-discovery mode: test these common streaming bitrates for readiness
+STREAMING_TEST_RATES=(5 8 10 15 20 25)
 
 case "${SERVER_MODE}" in
   public)
@@ -65,16 +83,8 @@ esac
 # ---------------- Operator Input ----------------
 read -rp "Test location (e.g. Church, Home): " TEST_LOCATION
 read -rp "Test description: " TEST_DESCRIPTION
-read -rp "Livestream target bitrate in Mbps (2-80) [${LIVESTREAM_TARGET_MBPS_DEFAULT}]: " LIVESTREAM_TARGET_MBPS
 TEST_LOCATION=${TEST_LOCATION:-unspecified}
 TEST_DESCRIPTION=${TEST_DESCRIPTION:-none}
-LIVESTREAM_TARGET_MBPS=${LIVESTREAM_TARGET_MBPS:-${LIVESTREAM_TARGET_MBPS_DEFAULT}}
-
-while ! [[ "${LIVESTREAM_TARGET_MBPS}" =~ ^[0-9]+$ ]] || (( LIVESTREAM_TARGET_MBPS < 2 || LIVESTREAM_TARGET_MBPS > 80 )); do
-  echo "Invalid bitrate. Enter an integer between 2 and 80 Mbps." >&2
-  read -rp "Livestream target bitrate in Mbps (2-80) [${LIVESTREAM_TARGET_MBPS_DEFAULT}]: " LIVESTREAM_TARGET_MBPS
-  LIVESTREAM_TARGET_MBPS=${LIVESTREAM_TARGET_MBPS:-${LIVESTREAM_TARGET_MBPS_DEFAULT}}
-done
 
 OUTDIR="iperf_test_${TEST_LOCATION}_${SCRIPT_START_TS}"
 mkdir -p "${OUTDIR}"
@@ -148,14 +158,14 @@ TCP Endpoint: ${TCP_SERVER}:${TCP_PORT}
 UDP Endpoint: ${UDP_SERVER}:${UDP_PORT}
 Host: $(hostname)
 User: $(whoami)
-Livestream Target: ${LIVESTREAM_TARGET_MBPS} Mbps
+Mode: Auto-discovery (no target bitrate specified)
 EOF
 
 # ---------------- Path Evidence ----------------
 log "Collecting path evidence"
 
 log "Path evidence: ipconfig"
-ipconfig.exe /all              > "${OUTDIR}/path_ipconfig.txt"
+ipconfig.exe //all             > "${OUTDIR}/path_ipconfig.txt"
 
 log "Path evidence: wlan"
 netsh.exe wlan show interfaces > "${OUTDIR}/path_wlan.txt" 2>&1 || true
@@ -279,6 +289,10 @@ UDP_FIRST_FAIL_MBPS="${UDP_FIRST_FAIL_MBPS:-}"
 UDP_EXACT_CEILING_MBPS=""
 UDP_LOWER_BOUND_MBPS=""
 
+record_udp_first_fail() {
+  [[ -n "${UDP_FIRST_FAIL_MBPS}" ]] || UDP_FIRST_FAIL_MBPS="$1"
+}
+
 udp_probe() {
   local rate="$1" dur="$2" tag="$3"
   local outfile="${OUTDIR}/${tag}.txt"
@@ -295,25 +309,28 @@ udp_probe() {
     | tee "${outfile}" || {
       abort_if_iperf_connectivity_failed "${outfile}" "UDP probe ${rate} Mbps"
       if mark_if_iperf_inconclusive_failed "${outfile}" "UDP probe ${rate} Mbps"; then
-        return 2
+        return "${UDP_PROBE_INCONCLUSIVE}"
       fi
-      return 1
+      return "${UDP_PROBE_FAIL}"
     }
 
+  # Extract receiver throughput and loss from iperf3 output
   local line
   line=$(awk '
     /receiver/ && /Mbits\/sec/ { last=$0 }
     END { print last }
   ' "${outfile}")
 
-  [[ "${line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec.*\(([0-9.]+)%\) ]] || return 1
+  [[ "${line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec.*\(([0-9.]+)%\) ]] || return "${UDP_PROBE_FAIL}"
 
   local achieved="${BASH_REMATCH[1]}"
   local loss="${BASH_REMATCH[2]}"
 
+  # Validate: loss <= max_loss_pct AND achieved >= (rate * min_delivery_pct / 100)
+  # Using awk for floating-point arithmetic (bash only handles integers)
   awk -v a="${achieved}" -v r="${rate}" -v l="${loss}" \
       -v maxl="${UDP_MAX_LOSS_PCT}" -v mind="${UDP_MIN_DELIVERY_PCT}" \
-      'BEGIN { exit !(l<=maxl && a >= (r*mind/100)) }'
+      'BEGIN { exit !(l <= maxl && a >= (r * mind / 100)) }'
 }
 
 low=0
@@ -329,9 +346,10 @@ elif [[ "${SERVER_MODE}" == "public" ]]; then
     echo "INFO RATE ${LIVESTREAM_TARGET_MBPS} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
   else
     rc=$?
-    if (( rc == 2 )); then
+    if (( rc == UDP_PROBE_INCONCLUSIVE )); then
       UDP_STATUS="INCONCLUSIVE"
     else
+      record_udp_first_fail "${LIVESTREAM_TARGET_MBPS}"
       echo "INFO RATE ${LIVESTREAM_TARGET_MBPS} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
     fi
   fi
@@ -348,9 +366,10 @@ else
       high="${next}"
     else
       rc=$?
-      if (( rc == 2 )); then
+      if (( rc == UDP_PROBE_INCONCLUSIVE )); then
         UDP_STATUS="INCONCLUSIVE"
       else
+        record_udp_first_fail "${high}"
         echo "RATE ${high} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
       fi
       break
@@ -365,10 +384,11 @@ else
         low="${mid}"
       else
         rc=$?
-        if (( rc == 2 )); then
+        if (( rc == UDP_PROBE_INCONCLUSIVE )); then
           UDP_STATUS="INCONCLUSIVE"
           break
         else
+          record_udp_first_fail "${mid}"
           echo "RATE ${mid} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
           high=$(( mid - 1 ))
         fi
@@ -382,23 +402,28 @@ else
 
       if (( PROOF_RATE <= UDP_MAX_RATE_MBPS )); then
         if udp_probe "${PROOF_RATE}" "${UDP_PROBE_DURATION}" "udp_probe_plus${PROOF_RATE}m"; then
+          echo "PROOF ${PROOF_RATE} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
           UDP_STATUS="LOWER_BOUND"
           UDP_LOWER_BOUND_MBPS="${PROOF_RATE}"
         else
           rc=$?
-          if (( rc == 2 )); then
+          if (( rc == UDP_PROBE_INCONCLUSIVE )); then
             UDP_STATUS="INCONCLUSIVE"
           else
-            UDP_FIRST_FAIL_MBPS="${PROOF_RATE}"
+            record_udp_first_fail "${PROOF_RATE}"
+            echo "PROOF ${PROOF_RATE} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
             if udp_probe "${UDP_CEILING_MBPS}" "${UDP_CONFIRM_DURATION}" \
                  "udp_ceiling_confirm_${UDP_CEILING_MBPS}m"; then
+              echo "CONFIRM ${UDP_CEILING_MBPS} PASS" >> "${OUTDIR}/udp_ceiling_search.txt"
               UDP_STATUS="PASS"
               UDP_EXACT_CEILING_MBPS="${UDP_CEILING_MBPS}"
             else
               rc=$?
-              if (( rc == 2 )); then
+              if (( rc == UDP_PROBE_INCONCLUSIVE )); then
                 UDP_STATUS="INCONCLUSIVE"
               else
+                record_udp_first_fail "${UDP_CEILING_MBPS}"
+                echo "CONFIRM ${UDP_CEILING_MBPS} FAIL" >> "${OUTDIR}/udp_ceiling_search.txt"
                 UDP_STATUS="FAIL"
               fi
             fi
@@ -422,39 +447,33 @@ elif [[ -n "${UDP_LOWER_BOUND_MBPS}" ]]; then
   LIVESTREAM_PROVEN_MBPS="${UDP_LOWER_BOUND_MBPS}"
 fi
 
-# TCP downlink failures do NOT block livestream readiness.
-# Livestream workloads are uplink-dominated; downlink is informational.
-if [[ "${SERVER_MODE}" == "public" ]]; then
-  if (( TEST_INCONCLUSIVE )) || [[ "${TCP_DOWN_STATUS}" == "INCONCLUSIVE" || "${UDP_STATUS}" == "INCONCLUSIVE" ]]; then
-    LIVESTREAM_STATUS="INCONCLUSIVE"
-    LIVESTREAM_BASIS="${TEST_INCONCLUSIVE_REASON:-Public-mode testing could not complete reliably}"
-  else
-    LIVESTREAM_STATUS="ESTIMATED"
-    LIVESTREAM_BASIS="Public reverse-mode TCP baseline and informational public UDP probe only"
-  fi
+# Auto-discovery mode: determine test reliability and achievable rates
+if (( TEST_INCONCLUSIVE )) || [[ "${UDP_STATUS}" == "INCONCLUSIVE" ]]; then
+  DISCOVERY_STATUS="INCONCLUSIVE"
+  DISCOVERY_BASIS="${TEST_INCONCLUSIVE_REASON:-Testing could not complete reliably}"
+  DISCOVERED_CEILING="unknown"
 else
-  if (( TEST_INCONCLUSIVE )) || [[ "${TCP_UP_STATUS}" == "INCONCLUSIVE" || "${TCP_DOWN_STATUS}" == "INCONCLUSIVE" || "${UDP_STATUS}" == "INCONCLUSIVE" ]]; then
-    LIVESTREAM_STATUS="INCONCLUSIVE"
-    LIVESTREAM_BASIS="${TEST_INCONCLUSIVE_REASON:-Private-mode testing could not complete reliably}"
-  elif [[ "${TCP_UP_STATUS}" == "PASS" ]]; then
-    if awk -v proven="${LIVESTREAM_PROVEN_MBPS}" -v target="${LIVESTREAM_TARGET_MBPS}" \
-         'BEGIN { exit !(proven >= target) }'; then
-      if [[ "${UDP_STATUS}" == "PASS" ]]; then
-        LIVESTREAM_STATUS="READY"
-        LIVESTREAM_BASIS="Confirmed UDP ceiling ${UDP_EXACT_CEILING_MBPS} Mbps and TCP uplink passed"
-      elif [[ "${UDP_STATUS}" == "LOWER_BOUND" ]]; then
-        LIVESTREAM_STATUS="READY"
-        LIVESTREAM_BASIS="Proven UDP lower bound ${UDP_LOWER_BOUND_MBPS} Mbps meets ${LIVESTREAM_TARGET_MBPS} Mbps target and TCP uplink passed"
-      else
-        LIVESTREAM_STATUS="NOT READY"
-        LIVESTREAM_BASIS="Private mode UDP certification did not produce a usable ceiling"
-      fi
-    else
-      LIVESTREAM_STATUS="NOT READY"
-      LIVESTREAM_BASIS="Proven uplink ${LIVESTREAM_PROVEN_MBPS} Mbps is below ${LIVESTREAM_TARGET_MBPS} Mbps target"
-    fi
+  DISCOVERY_STATUS="SUCCESS"
+  DISCOVERED_CEILING="${LIVESTREAM_PROVEN_MBPS}"
+  if [[ "${UDP_STATUS}" == "PASS" ]]; then
+    DISCOVERY_BASIS="Exact UDP ceiling confirmed at ${UDP_EXACT_CEILING_MBPS} Mbps"
+  elif [[ "${UDP_STATUS}" == "LOWER_BOUND" ]]; then
+    DISCOVERY_BASIS="UDP lower bound proven at ${UDP_LOWER_BOUND_MBPS} Mbps (higher rates not tested)"
+  else
+    DISCOVERY_STATUS="LIMITED"
+    DISCOVERED_CEILING="0"
+    DISCOVERY_BASIS="UDP discovery did not find a usable ceiling"
   fi
 fi
+
+# Determine achievable rates
+ACHIEVABLE_RATES=""
+for rate in "${STREAMING_TEST_RATES[@]}"; do
+  if (( LIVESTREAM_PROVEN_MBPS >= rate )); then
+    ACHIEVABLE_RATES="${ACHIEVABLE_RATES}${rate}Mbps "
+  fi
+done
+ACHIEVABLE_RATES=${ACHIEVABLE_RATES%% }  # trim trailing space
 
 # ---------------- Summary ----------------
 cat > "${OUTDIR}/summary.txt" <<EOF
@@ -470,10 +489,11 @@ UDP Endpoint: ${UDP_SERVER}:${UDP_PORT}
 TCP Uplink:   ${TCP_UP_STATUS}
 TCP Downlink: ${TCP_DOWN_STATUS}
 
-Livestream Readiness: ${LIVESTREAM_STATUS}
-Livestream Target:    ${LIVESTREAM_TARGET_MBPS} Mbps
-Livestream Basis:     ${LIVESTREAM_BASIS}
+Discovery Status:    ${DISCOVERY_STATUS}
+Discovered Ceiling:  ${DISCOVERED_CEILING} Mbps
+Discovery Basis:     ${DISCOVERY_BASIS}
 
+Achievable Bitrates: ${ACHIEVABLE_RATES:-none}
 UDP Status:          ${UDP_STATUS}
 UDP Mode Note:       $( [[ "${SERVER_MODE}" == "public" ]] && echo "Public informational probe only" || echo "Certified private ceiling test" )
 UDP Exact Ceiling:   ${UDP_EXACT_CEILING_MBPS:-none} Mbps

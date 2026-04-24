@@ -15,8 +15,8 @@ The script is designed to:
 - ✅ Support **location comparison testing** (e.g., Church vs Home)
 - ✅ Generate artifacts appropriate for **Tier 2 / Network Engineering review**
 - ✅ Show a simple end-of-run report in the terminal
-- ✅ Report a basic **livestream readiness** verdict from measured results
-- ✅ Let the operator choose a **per-run livestream target bitrate**
+- ✅ **Auto-discover the optimal sustainable bitrate** — no target needed
+- ✅ Report achievable bitrates for common streaming tiers (5, 8, 10, 15, 20, 25 Mbps)
 - ✅ Separate **public estimation** from **private certification** explicitly
 - ✅ Distinguish **hard connectivity failures** from **inconclusive server-side failures**
 - ✅ Show live stage progress during a run
@@ -65,7 +65,7 @@ When executed, the script performs the following steps:
 
 ### 1. Environment Setup
 
-- Prompts for a test location, short description, and per-run livestream target bitrate
+- Prompts for a test location and short description only
 - Creates a timestamped output directory:  
   `iperf_test_<Location>_YYYY-MM-DD_HH-MM-SS/`
 
@@ -124,7 +124,7 @@ chmod +x iperf_uplink_test.sh
 ./iperf_uplink_test.sh
 ```
 
-The script prompts for a test location, description, and a livestream target bitrate between `2` and `80` Mbps, then runs the full characterization suite. Press Enter at the bitrate prompt to use the default `8 Mbps`. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10-15 minutes**.
+The script prompts for a test location and description, then runs the full characterization suite automatically. No bitrate target is needed — the script discovers the ceiling and reports which common streaming rates (5, 8, 10, 15, 20, 25 Mbps) are achievable. Runtime depends on how many UDP probe steps are needed, but a typical run is approximately **10-15 minutes**.
 
 Before running in the field, set `SERVER_MODE` in `iperf_uplink_test.sh` to either `private` or `public` based on whether you want certification-style testing or estimation-style testing.
 
@@ -135,10 +135,9 @@ Optional config flags near the top of the script include:
 Current bitrate tuning is intentionally conservative for cellular and fixed-wireless uplinks:
 
 - `UDP_INITIAL_RATE_MBPS=2`
-- Runtime bitrate prompt range: `2-80 Mbps`
-- Default prompted bitrate: `8 Mbps`
+- `STREAMING_TEST_RATES=(5 8 10 15 20 25)` — rates checked for achievability in the summary
 
-This means private mode proves the path starting at `2 Mbps`, and public mode performs its informational UDP check at the bitrate selected at runtime.
+This means private mode proves the path starting at `2 Mbps`. Public mode performs its informational UDP check at 8 Mbps by default (first rate in `STREAMING_TEST_RATES`).
 
 ## Output Structure
 
@@ -184,12 +183,14 @@ The saved summary includes:
 - Test location and detected interface type
 - Server mode and selected TCP/UDP endpoints
 - TCP uplink and downlink pass/fail status
-- Livestream readiness, target bitrate, and the reason for the verdict
+- Discovery status and discovered UDP ceiling (Mbps)
+- Achievable bitrates for common streaming tiers (5, 8, 10, 15, 20, 25 Mbps)
 - A UDP mode note indicating whether the result came from a certified private ceiling test or a public informational probe
 - UDP result semantics: `PASS` means an exact ceiling was confirmed with a longer validation probe in `private` mode
-- UDP result semantics: `LOWER_BOUND` means the configured maximum tested rate still passed in `private` mode, so the exact ceiling was not found
+- UDP result semantics: `LOWER_BOUND` means the next proof probe above the discovered ceiling also passed in `private` mode, so the exact failure point was not observed within the configured precision
 - UDP result semantics: `INFO_ONLY` means a public informational probe was run and no ceiling certification was attempted
 - UDP result semantics: `INCONCLUSIVE` means the server was reachable enough to respond but the test could not complete reliably, such as a busy or policy-side refusal
+- The UDP search artifact records search probes plus proof and confirmation outcomes so the summary can be audited directly
 - Path MTU and the UDP payload size used for testing
 
 ## Failure Semantics
@@ -219,7 +220,7 @@ This allows **location-dependent issues** to be conclusively identified.
 
 - Reduced MTU values are common with WireGuard over cellular and are expected
 - UDP receive behavior depends on firewall policy at the iperf server
-- TCP results are the authoritative indicator of uplink health
+- TCP uplink acts as a prerequisite gate, but private-mode livestream readiness is certified from the proven UDP result
 - In `private` mode, the UDP ceiling is considered a pass when packet loss is 0% and delivered bitrate is at least 99% of the offered rate
 - In `public` mode, livestream readiness is reported as `ESTIMATED` because no authoritative private-style UDP ceiling is attempted, even if the configured host is your own VPS
 - TCP downlink is informational for livestream readiness; readiness decisions are uplink-focused
