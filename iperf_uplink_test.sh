@@ -2,6 +2,13 @@
 set -u
 set -o pipefail
 
+# OS detection
+case "$(uname -s 2>/dev/null)" in
+  Linux*)  OS_TYPE="linux"   ;;
+  Darwin*) OS_TYPE="linux"   ;;
+  *)       OS_TYPE="windows" ;;
+esac
+
 # Pre-flight dependency check
 command -v iperf3 &>/dev/null || { echo "ERROR: iperf3 not found in PATH" >&2; exit 1; }
 command -v timeout &>/dev/null || { echo "ERROR: timeout utility not found in PATH" >&2; exit 1; }
@@ -24,7 +31,14 @@ TOOL_NAME="iperf Uplink Characterization Tool"
 # - Auto-discovery mode: finds optimal sustainable bitrate (no target prompt)
 # - Reports achievable rates for common streaming bitrates
 # - Simplified output focused on discovered ceiling
-TOOL_VERSION="v1.8"
+# v1.9 changes:
+# - UDP probe retries once before accepting FAIL (filters transient control-socket errors)
+# - Retry output saved to separate _retry.txt file for traceability
+# - TCP duration reduced 60s -> 30s
+# - UDP probe duration reduced 20s -> 10s
+# - UDP confirm duration reduced 60s -> 30s
+# - Traceroute timeout reduced 45s -> 25s
+TOOL_VERSION="v1.9"
 SCRIPT_START_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 
 # ---------------- Config ----------------
@@ -43,12 +57,12 @@ PUBLIC_UDP_SERVER="13.92.28.242"
 PUBLIC_UDP_PORT=5201
 
 PARALLEL=4
-TCP_DURATION=60
+TCP_DURATION=30
 
 UDP_INITIAL_RATE_MBPS=2
 UDP_MAX_RATE_MBPS=200
-UDP_PROBE_DURATION=20
-UDP_CONFIRM_DURATION=60
+UDP_PROBE_DURATION=10
+UDP_CONFIRM_DURATION=30
 UDP_PRECISION_MBPS=1
 UDP_INFO_PROBE_DURATION=15
 
@@ -165,29 +179,57 @@ EOF
 log "Collecting path evidence"
 
 log "Path evidence: ipconfig"
-ipconfig.exe //all             > "${OUTDIR}/path_ipconfig.txt"
+if [[ "${OS_TYPE}" == "windows" ]]; then
+  ipconfig.exe //all > "${OUTDIR}/path_ipconfig.txt"
+else
+  { ip addr show 2>/dev/null || ifconfig -a 2>/dev/null; } > "${OUTDIR}/path_ipconfig.txt"
+fi
 
 log "Path evidence: wlan"
-netsh.exe wlan show interfaces > "${OUTDIR}/path_wlan.txt" 2>&1 || true
+if [[ "${OS_TYPE}" == "windows" ]]; then
+  netsh.exe wlan show interfaces > "${OUTDIR}/path_wlan.txt" 2>&1 || true
+else
+  { iw dev 2>/dev/null || iwconfig 2>/dev/null || echo "wireless info unavailable"; } > "${OUTDIR}/path_wlan.txt" 2>&1 || true
+fi
 
 log "Path evidence: route"
-route.exe print                > "${OUTDIR}/path_route.txt"
+if [[ "${OS_TYPE}" == "windows" ]]; then
+  route.exe print > "${OUTDIR}/path_route.txt"
+else
+  { ip route show 2>/dev/null || route -n 2>/dev/null; } > "${OUTDIR}/path_route.txt"
+fi
 
 log "Path evidence: arp"
-arp.exe -a                     > "${OUTDIR}/path_arp.txt"
+if [[ "${OS_TYPE}" == "windows" ]]; then
+  arp.exe -a > "${OUTDIR}/path_arp.txt"
+else
+  { ip neigh show 2>/dev/null || arp -a 2>/dev/null; } > "${OUTDIR}/path_arp.txt"
+fi
 
 if [[ "${SERVER_MODE}" == "private" ]]; then
   log "Path evidence: traceroute"
-  if ! timeout 45s tracert.exe -d -h 12 -w 750 "${TCP_SERVER}" > "${OUTDIR}/path_traceroute.txt" 2>&1; then
-    echo "Traceroute timed out or failed after 45 seconds" > "${OUTDIR}/path_traceroute.txt"
+  if [[ "${OS_TYPE}" == "windows" ]]; then
+    if ! timeout 25s tracert.exe -d -h 12 -w 750 "${TCP_SERVER}" > "${OUTDIR}/path_traceroute.txt" 2>&1; then
+      echo "Traceroute timed out or failed after 25 seconds" > "${OUTDIR}/path_traceroute.txt"
+    fi
+  else
+    if ! timeout 25s traceroute -n -m 12 -w 1 "${TCP_SERVER}" > "${OUTDIR}/path_traceroute.txt" 2>&1; then
+      echo "Traceroute timed out or failed after 25 seconds" > "${OUTDIR}/path_traceroute.txt"
+    fi
   fi
 else
   echo "Public server mode: traceroute skipped" > "${OUTDIR}/path_traceroute.txt"
 fi
 
 PATH_INTERFACE="wired"
-if grep -Eqi '^[[:space:]]*State[[:space:]]*:[[:space:]]*connected[[:space:]]*$' "${OUTDIR}/path_wlan.txt"; then
-  PATH_INTERFACE="wifi"
+if [[ "${OS_TYPE}" == "windows" ]]; then
+  if grep -Eqi '^[[:space:]]*State[[:space:]]*:[[:space:]]*connected[[:space:]]*$' "${OUTDIR}/path_wlan.txt"; then
+    PATH_INTERFACE="wifi"
+  fi
+else
+  if grep -qi 'ssid\|type managed\|Interface ' "${OUTDIR}/path_wlan.txt" 2>/dev/null; then
+    PATH_INTERFACE="wifi"
+  fi
 fi
 
 cat > "${OUTDIR}/path_summary.txt" <<EOF
@@ -201,11 +243,11 @@ find_path_mtu() {
   local low=1200 high=1472 mid ok=0
   while (( low <= high )); do
     mid=$(( (low + high) / 2 ))
-    if ping.exe -n 1 -f -l "${mid}" "${UDP_SERVER}" | grep -qi "TTL="; then
-      ok="${mid}"; low=$(( mid + 1 ))
+    if [[ "${OS_TYPE}" == "windows" ]]; then
+      ping.exe -n 1 -f -l "${mid}" "${UDP_SERVER}" | grep -qi "TTL="
     else
-      high=$(( mid - 1 ))
-    fi
+      ping -c 1 -M do -s "${mid}" -W 2 "${UDP_SERVER}" &>/dev/null
+    fi && { ok="${mid}"; low=$(( mid + 1 )); } || high=$(( mid - 1 ))
   done
   [[ $ok -gt 0 ]] || return 1
   PATH_MTU_PAYLOAD="${ok}"
@@ -295,42 +337,72 @@ record_udp_first_fail() {
 
 udp_probe() {
   local rate="$1" dur="$2" tag="$3"
-  local outfile="${OUTDIR}/${tag}.txt"
+  local attempt outfile pipe_rc line achieved loss
 
-  log "UDP probe ${rate} Mbps for ${dur}s"
+  for attempt in 1 2; do
+    if (( attempt == 2 )); then
+      log "UDP probe ${rate} Mbps retrying (attempt 2 of 2)"
+      outfile="${OUTDIR}/${tag}_retry.txt"
+    else
+      outfile="${OUTDIR}/${tag}.txt"
+      log "UDP probe ${rate} Mbps for ${dur}s"
+    fi
 
-  timeout "${IPERF_TIMEOUT_SEC}" iperf3 \
-    -c "${UDP_SERVER}" \
-    -p "${UDP_PORT}" \
-    -u -b "${rate}M" \
-    -t "${dur}" \
-    -l "${UDP_PAYLOAD_BYTES}" \
-    $( (( IPERF_JSON )) && echo "--json" ) \
-    | tee "${outfile}" || {
+    timeout "${IPERF_TIMEOUT_SEC}" iperf3 \
+      -c "${UDP_SERVER}" \
+      -p "${UDP_PORT}" \
+      -u -b "${rate}M" \
+      -t "${dur}" \
+      -l "${UDP_PAYLOAD_BYTES}" \
+      $( (( IPERF_JSON )) && echo "--json" ) \
+      | tee "${outfile}"
+    pipe_rc=${PIPESTATUS[0]}
+
+    if (( pipe_rc != 0 )); then
       abort_if_iperf_connectivity_failed "${outfile}" "UDP probe ${rate} Mbps"
       if mark_if_iperf_inconclusive_failed "${outfile}" "UDP probe ${rate} Mbps"; then
         return "${UDP_PROBE_INCONCLUSIVE}"
       fi
+      if (( attempt < 2 )); then
+        log "UDP probe ${rate} Mbps failed on attempt ${attempt}, retrying..."
+        continue
+      fi
       return "${UDP_PROBE_FAIL}"
-    }
+    fi
 
-  # Extract receiver throughput and loss from iperf3 output
-  local line
-  line=$(awk '
-    /receiver/ && /Mbits\/sec/ { last=$0 }
-    END { print last }
-  ' "${outfile}")
+    # Extract receiver throughput and loss from iperf3 output
+    line=$(awk '
+      /receiver/ && /Mbits\/sec/ { last=$0 }
+      END { print last }
+    ' "${outfile}")
 
-  [[ "${line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec.*\(([0-9.]+)%\) ]] || return "${UDP_PROBE_FAIL}"
+    if [[ ! "${line}" =~ ([0-9.]+)[[:space:]]+Mbits/sec.*\(([0-9.]+)%\) ]]; then
+      if (( attempt < 2 )); then
+        log "UDP probe ${rate} Mbps output unparseable on attempt ${attempt}, retrying..."
+        continue
+      fi
+      return "${UDP_PROBE_FAIL}"
+    fi
 
-  local achieved="${BASH_REMATCH[1]}"
-  local loss="${BASH_REMATCH[2]}"
+    achieved="${BASH_REMATCH[1]}"
+    loss="${BASH_REMATCH[2]}"
 
-  # Validate: loss <= max_loss_pct AND achieved >= (rate * min_delivery_pct / 100)
-  # Using awk for floating-point arithmetic (bash only handles integers)
-  awk -v a="${achieved}" -v r="${rate}" -v l="${loss}" \
-      -v maxl="${UDP_MAX_LOSS_PCT}" -v mind="${UDP_MIN_DELIVERY_PCT}" \
-      'BEGIN { exit !(l <= maxl && a >= (r * mind / 100)) }'
+    # Validate: loss <= max_loss_pct AND achieved >= (rate * min_delivery_pct / 100)
+    # Using awk for floating-point arithmetic (bash only handles integers)
+    if awk -v a="${achieved}" -v r="${rate}" -v l="${loss}" \
+        -v maxl="${UDP_MAX_LOSS_PCT}" -v mind="${UDP_MIN_DELIVERY_PCT}" \
+        'BEGIN { exit !(l <= maxl && a >= (r * mind / 100)) }'; then
+      return "${UDP_PROBE_PASS}"
+    fi
+
+    if (( attempt < 2 )); then
+      log "UDP probe ${rate} Mbps did not meet threshold on attempt ${attempt}, retrying..."
+      continue
+    fi
+    return "${UDP_PROBE_FAIL}"
+  done
+
+  return "${UDP_PROBE_FAIL}"
 }
 
 low=0
